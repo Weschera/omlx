@@ -4827,6 +4827,115 @@ def _recovery_calls(events, api):
     ]
 
 
+_MISTRAL_READ_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+        },
+    },
+}
+
+
+async def _mistral_stream(raw, api):
+    from omlx.api.anthropic_models import MessagesRequest
+    from omlx.api.openai_models import ChatCompletionRequest
+    from omlx.api.responses_models import ResponsesRequest
+    from omlx.server import (
+        stream_anthropic_messages,
+        stream_chat_completion,
+        stream_responses_api,
+    )
+    from mlx_lm.tool_parsers import mistral
+
+    engine = MockBaseEngine()
+    engine._supports_early_tool_call_streaming = True
+    engine.tokenizer.has_tool_calling = True
+    engine.tokenizer.tool_call_start = mistral.tool_call_start
+    engine.tokenizer.tool_call_end = mistral.tool_call_end
+    engine.tokenizer.tool_parser = mistral.parse_tool_call
+    tools = [_MISTRAL_READ_TOOL]
+    engine.set_stream_outputs(
+        [
+            MockGenerationOutput(text=raw[: i + 7], new_text=raw[i : i + 7])
+            for i in range(0, len(raw), 7)
+        ]
+        + [MockGenerationOutput(text=raw, finished=True, finish_reason="stop")]
+    )
+    messages = [{"role": "user", "content": "Read the file"}]
+    if api == "chat":
+        request = ChatCompletionRequest(model="test", messages=messages, stream=True)
+        stream = stream_chat_completion(engine, messages, request, tools=tools)
+    elif api == "anthropic":
+        request = MessagesRequest(
+            model="test", messages=messages, max_tokens=1024, stream=True
+        )
+        stream = stream_anthropic_messages(
+            engine, messages, request, tools=tools
+        )
+    else:
+        request = ResponsesRequest(model="test", input="Read the file", stream=True)
+        stream = stream_responses_api(
+            engine, messages, request, tools=tools, store_response=False
+        )
+    events = []
+    async for event in stream:
+        for line in event.splitlines():
+            if line.startswith("data: {"):
+                events.append(json.loads(line[6:]))
+    return events
+
+
+def _stream_tool_call_warnings(events, api):
+    if api == "chat":
+        return [w for e in events for w in e.get("tool_call_warnings", [])]
+    if api == "anthropic":
+        return [
+            w
+            for e in events
+            if e.get("type") == "message_delta"
+            for w in e.get("tool_call_warnings", [])
+        ]
+    completed = [e for e in events if e.get("type") == "response.completed"]
+    return (
+        completed[-1]["response"].get("tool_call_warnings", [])
+        if completed
+        else []
+    )
+
+
+_MISTRAL_GOOD_CALL = '[TOOL_CALLS]read[ARGS]{"path": "a.txt"}'
+_MISTRAL_BAD_CALL = '[TOOL_CALLS]read[ARGS]{"path": "b.txt": 5-9"}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("valid_first", [True, False], ids=["after", "before"])
+async def test_mistral_rejected_sibling_stream_reports_warning(api, valid_first):
+    raw = (
+        _MISTRAL_GOOD_CALL + _MISTRAL_BAD_CALL
+        if valid_first
+        else _MISTRAL_BAD_CALL + _MISTRAL_GOOD_CALL
+    )
+    events = await _mistral_stream(raw, api)
+
+    assert len(_recovery_calls(events, api)) == 1
+    assert _stream_tool_call_warnings(events, api) == [
+        "1 malformed tool call rejected"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+async def test_mistral_valid_stream_has_no_warning(api):
+    events = await _mistral_stream(_MISTRAL_GOOD_CALL, api)
+
+    assert len(_recovery_calls(events, api)) == 1
+    assert _stream_tool_call_warnings(events, api) == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "api,chunk_size",
@@ -5277,7 +5386,12 @@ async def test_recovered_prose_reaches_responses_final_text():
 
 
 def _nonstream_tool_call_client(
-    monkeypatch, body: str, *, qwen_parser=True, finish_reason="stop"
+    monkeypatch,
+    body: str,
+    *,
+    qwen_parser=True,
+    finish_reason="stop",
+    mistral_parser=False,
 ):
     """Return a client whose model generates ``body`` for non-stream requests."""
     from types import SimpleNamespace
@@ -5299,6 +5413,12 @@ def _nonstream_tool_call_client(
         from mlx_lm.tool_parsers.qwen3_coder import parse_tool_call
 
         engine._tokenizer.tool_parser = parse_tool_call
+    elif mistral_parser:
+        from mlx_lm.tool_parsers import mistral
+
+        engine._tokenizer.tool_call_start = mistral.tool_call_start
+        engine._tokenizer.tool_call_end = mistral.tool_call_end
+        engine._tokenizer.tool_parser = mistral.parse_tool_call
     engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=object()))
     monkeypatch.setattr(engine, "_preflight_or_raise_with_eviction", AsyncMock())
 
@@ -5359,6 +5479,51 @@ _NONSTREAM_RECOVERY_REQUESTS = {
         ],
     },
 }
+
+
+_MISTRAL_WRITE_GOOD = '[TOOL_CALLS]write[ARGS]{"content": "hello"}'
+_MISTRAL_WRITE_BAD = '[TOOL_CALLS]write[ARGS]{"content": "README.md": 5-9"}'
+
+
+@pytest.mark.parametrize("path", list(_NONSTREAM_RECOVERY_REQUESTS))
+@pytest.mark.parametrize("valid_first", [True, False], ids=["after", "before"])
+def test_nonstream_mistral_rejected_sibling_reports_warning(
+    monkeypatch, path, valid_first
+):
+    raw = (
+        _MISTRAL_WRITE_GOOD + _MISTRAL_WRITE_BAD
+        if valid_first
+        else _MISTRAL_WRITE_BAD + _MISTRAL_WRITE_GOOD
+    )
+    client = _nonstream_tool_call_client(
+        monkeypatch, raw, qwen_parser=False, mistral_parser=True
+    )
+    response = client.post(path, json=_NONSTREAM_RECOVERY_REQUESTS[path])
+    client.close()
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["tool_call_warnings"] == ["1 malformed tool call rejected"]
+    if path == "/v1/chat/completions":
+        assert len(body["choices"][0]["message"]["tool_calls"]) == 1
+    elif path == "/v1/messages":
+        tool_uses = [b for b in body["content"] if b["type"] == "tool_use"]
+        assert len(tool_uses) == 1
+    else:
+        function_calls = [i for i in body["output"] if i["type"] == "function_call"]
+        assert len(function_calls) == 1
+
+
+@pytest.mark.parametrize("path", list(_NONSTREAM_RECOVERY_REQUESTS))
+def test_nonstream_mistral_valid_call_has_no_warning(monkeypatch, path):
+    client = _nonstream_tool_call_client(
+        monkeypatch, _MISTRAL_WRITE_GOOD, qwen_parser=False, mistral_parser=True
+    )
+    response = client.post(path, json=_NONSTREAM_RECOVERY_REQUESTS[path])
+    client.close()
+
+    assert response.status_code == 200, response.text
+    assert not response.json().get("tool_call_warnings")
 
 
 @pytest.mark.parametrize("path", list(_NONSTREAM_RECOVERY_REQUESTS))

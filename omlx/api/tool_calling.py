@@ -196,6 +196,7 @@ class ToolCallExtraction:
     cleaned_thinking: str
     tool_calls_from_thinking: bool = False
     parse_errors: tuple[str, ...] = ()
+    rejected_tool_calls: int = 0
 
 
 # Declared-type buckets for schema-aware parameter coercion, mirroring
@@ -2260,6 +2261,7 @@ def parse_tool_calls(
     tokenizer: Any,
     tools: Optional[List] = None,
     parse_errors: Optional[List[str]] = None,
+    rejected_calls: Optional[List[str]] = None,
 ) -> Tuple[str, Optional[List[ToolCall]]]:
     """
     Parse tool calls from model output.
@@ -2280,6 +2282,9 @@ def parse_tool_calls(
         tools: Tool definitions for type conversion (optional)
         parse_errors: Collects "malformed" when the native parser yields no
             call from a span that calls a declared tool (optional)
+        rejected_calls: Collects each malformed span that calls a declared
+            tool and is dropped, including when other calls are delivered
+            (optional)
 
     Returns:
         Tuple of (cleaned_text, tool_calls or None)
@@ -2294,7 +2299,7 @@ def parse_tool_calls(
         return cleaned_text, tool_calls or None
 
     cleaned_text, tool_calls = _parse_tool_calls_impl(
-        text, tokenizer, tools, parse_errors
+        text, tokenizer, tools, parse_errors, rejected_calls
     )
     if tool_calls and getattr(tokenizer, "tool_call_start", None) != "<｜DSML｜ calls>":
         _remap_tool_call_names(tool_calls, tools)
@@ -2306,6 +2311,7 @@ def _parse_tool_calls_impl(
     tokenizer: Any,
     tools: Optional[List] = None,
     parse_errors: Optional[List[str]] = None,
+    rejected_calls: Optional[List[str]] = None,
 ) -> Tuple[str, Optional[List[ToolCall]]]:
     """parse_tool_calls body, pre-remap. See the public wrapper's docstring."""
     cleaned_text = text
@@ -2428,6 +2434,8 @@ def _parse_tool_calls_impl(
                         _built = _build_tool_call(name, arguments)
                         if _built is not None:
                             tool_calls.append(_built)
+                        elif rejected_calls is not None and _opens_call(match, tools):
+                            rejected_calls.append(match[:200])
                 except (
                     ValueError,
                     json.JSONDecodeError,
@@ -2458,6 +2466,10 @@ def _parse_tool_calls_impl(
                                 _built = _build_tool_call(name, arguments)
                                 if _built is not None:
                                     tool_calls.append(_built)
+                                elif rejected_calls is not None and _opens_call(
+                                    match, tools
+                                ):
+                                    rejected_calls.append(match[:200])
                             gemma4_handled = True
                         except (
                             ValueError,
@@ -2494,6 +2506,8 @@ def _parse_tool_calls_impl(
                             primary_err,
                             match[:200],
                         )
+                        if rejected_calls is not None and _opens_call(match, tools):
+                            rejected_calls.append(match[:200])
                     continue
 
             if tool_calls:
@@ -2912,6 +2926,7 @@ def extract_tool_calls_with_thinking(
     """
     parse_errors = ()
     rejected: list[str] = []
+    dropped: list[str] = []
     parser = getattr(tokenizer, "tool_parser", None)
     if (
         finish_reason is not None
@@ -2928,7 +2943,7 @@ def extract_tool_calls_with_thinking(
         )
     else:
         cleaned_text, tool_calls = parse_tool_calls(
-            regular_content, tokenizer, tools, rejected
+            regular_content, tokenizer, tools, rejected, dropped
         )
 
     dsml_start = getattr(tokenizer, "tool_call_start", None)
@@ -2957,6 +2972,7 @@ def extract_tool_calls_with_thinking(
             errors.append("incomplete")
         parse_errors = tuple(errors)
         rejected = []
+        dropped = []
 
     cleaned_thinking = sanitize_tool_call_markup(thinking_content, tokenizer, tools=tools)
     tool_calls_from_thinking = False
@@ -3025,6 +3041,7 @@ def extract_tool_calls_with_thinking(
         cleaned_thinking=cleaned_thinking,
         tool_calls_from_thinking=tool_calls_from_thinking,
         parse_errors=parse_errors,
+        rejected_tool_calls=len(dropped),
     )
 
 

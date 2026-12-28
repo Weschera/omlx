@@ -520,6 +520,7 @@ class ChatCompletionResponse(BaseModel):
     choices: List[ChatCompletionChoice]
     usage: Usage = Field(default_factory=Usage)
     serving_model_id: Optional[str] = None
+    tool_call_warnings: Optional[List[str]] = None
 
 
 # =============================================================================
@@ -807,3 +808,4 @@ class ChatCompletionChunk(BaseModel):
     model: str
     choices: List[ChatCompletionChunkChoice]
     usage: Optional[Usage] = None  # Present on last chunk when include_usage=true
+    tool_call_warnings: Optional[List[str]] = None

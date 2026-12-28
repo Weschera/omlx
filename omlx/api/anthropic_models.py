@@ -294,6 +294,7 @@ class MessagesResponse(BaseModel):
     stop_reason: Literal["end_turn", "max_tokens", "stop_sequence", "tool_use"] | None = None
     stop_sequence: str | None = None
     usage: AnthropicUsage = Field(default_factory=AnthropicUsage)
+    tool_call_warnings: list[str] | None = None
 
 
 # =============================================================================

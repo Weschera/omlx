@@ -982,6 +982,7 @@ def convert_internal_to_anthropic_response(
     thinking: str | None = None,
     cached_tokens: int = 0,
     request_uses_cache_control: bool = False,
+    tool_call_warnings: list[str] | None = None,
 ) -> MessagesResponse:
     """
     Convert internal output to Anthropic MessagesResponse.
@@ -1006,6 +1007,7 @@ def convert_internal_to_anthropic_response(
         cached_tokens: Prompt tokens served from the prefix cache
         request_uses_cache_control: Whether the originating request carried
             ``cache_control`` on any system / tool / message block.
+        tool_call_warnings: Non-fatal warnings about dropped tool calls.
 
     Returns:
         Anthropic MessagesResponse
@@ -1084,6 +1086,7 @@ def convert_internal_to_anthropic_response(
             cache_creation_input_tokens=cache_creation,
             cache_read_input_tokens=cache_read,
         ),
+        tool_call_warnings=tool_call_warnings,
     )
 
 
@@ -1253,6 +1256,7 @@ def create_message_delta_event(
     input_tokens: int | None = None,
     cached_tokens: int = 0,
     request_uses_cache_control: bool = False,
+    tool_call_warnings: list[str] | None = None,
 ) -> str:
     """Create message_delta SSE event.
 
@@ -1273,14 +1277,14 @@ def create_message_delta_event(
     elif input_tokens is not None:
         usage["input_tokens"] = input_tokens
 
-    return format_sse_event(
-        "message_delta",
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
-            "usage": usage,
-        },
-    )
+    payload = {
+        "type": "message_delta",
+        "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
+        "usage": usage,
+    }
+    if tool_call_warnings:
+        payload["tool_call_warnings"] = tool_call_warnings
+    return format_sse_event("message_delta", payload)
 
 
 def create_message_stop_event() -> str:

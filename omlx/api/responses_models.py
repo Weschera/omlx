@@ -239,3 +239,4 @@ class ResponseObject(BaseModel):
     truncation: Optional[str] = None
     error: Optional[Dict[str, Any]] = None
     incomplete_details: Optional[Dict[str, str]] = None
+    tool_call_warnings: Optional[List[str]] = None

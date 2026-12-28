@@ -5816,6 +5816,7 @@ async def create_chat_completion(
             )
 
             # Protocol parsers can return structured tool_calls directly.
+            tool_call_warnings = None
             if output.tool_calls:
                 tool_calls = _convert_parser_tool_calls(output.tool_calls)
                 cleaned_text = regular_content
@@ -5829,6 +5830,7 @@ async def create_chat_completion(
                 )
                 cleaned_text = extraction.cleaned_text
                 tool_calls = extraction.tool_calls
+                tool_call_warnings = _tool_call_warnings(extraction)
                 recovered, withheld_payload = _nonstream_recovery_text(
                     extraction,
                     regular_content,
@@ -5881,6 +5883,7 @@ async def create_chat_completion(
             return ChatCompletionResponse(
                 model=request.model,
                 serving_model_id=serving_attribution,
+                tool_call_warnings=tool_call_warnings,
                 choices=[
                     ChatCompletionChoice(
                         message=AssistantMessage(
@@ -6914,6 +6917,17 @@ def _tool_call_failure(
     return _openai_error_body(message, 500, code=code)
 
 
+def _tool_call_warnings(
+    extraction: ToolCallExtraction | None,
+) -> list[str] | None:
+    """Report malformed tool calls dropped while valid sibling calls were kept."""
+    if extraction is None or not extraction.rejected_tool_calls:
+        return None
+    rejected = extraction.rejected_tool_calls
+    noun = "call" if rejected == 1 else "calls"
+    return [f"{rejected} malformed tool {noun} rejected"]
+
+
 def _take_recoverable_withheld_text(
     tool_filter: ToolCallStreamFilter | None,
     thinking_filter: ToolCallStreamFilter | None,
@@ -7505,6 +7519,7 @@ async def stream_chat_completion(
     tool_calls = None
     tool_failure = None
     parse_errors: tuple = ()
+    tool_call_warnings = None
     cleaned_text = accumulated_text
     terminal_tool_calls_authoritative = bool(last_output and last_output.tool_calls)
     if last_output and last_output.tool_calls:
@@ -7529,6 +7544,7 @@ async def stream_chat_completion(
         cleaned_text = extraction.cleaned_text
         tool_calls = extraction.tool_calls
         parse_errors = extraction.parse_errors
+        tool_call_warnings = _tool_call_warnings(extraction)
         tool_failure = _tool_call_failure(
             extraction,
             finish_reason=last_output.finish_reason if last_output else "stop",
@@ -7706,6 +7722,7 @@ async def stream_chat_completion(
     final_chunk = ChatCompletionChunk(
         id=response_id,
         model=request.model,
+        tool_call_warnings=tool_call_warnings,
         choices=[
             ChatCompletionChunkChoice(
                 delta=ChatCompletionChunkDelta(),
@@ -8129,6 +8146,7 @@ async def stream_anthropic_messages(
     tool_calls = None
     tool_failure = None
     parse_errors: tuple = ()
+    tool_call_warnings = None
     if last_output and last_output.tool_calls:
         # Protocol parser already extracted structured tool calls.
         tool_calls = _convert_parser_tool_calls(last_output.tool_calls)
@@ -8149,6 +8167,7 @@ async def stream_anthropic_messages(
         )
         tool_calls = extraction.tool_calls
         parse_errors = extraction.parse_errors
+        tool_call_warnings = _tool_call_warnings(extraction)
         tool_failure = _tool_call_failure(
             extraction,
             finish_reason=last_output.finish_reason if last_output else "stop",
@@ -8270,6 +8289,7 @@ async def stream_anthropic_messages(
         input_tokens=actual_input_tokens,
         cached_tokens=actual_cached_tokens,
         request_uses_cache_control=uses_cache_control,
+        tool_call_warnings=tool_call_warnings,
     )
 
     # Record metrics
@@ -8739,6 +8759,7 @@ async def create_anthropic_message(
             )
 
             # Protocol parsers can return structured tool_calls directly.
+            tool_call_warnings = None
             if output.tool_calls:
                 tool_calls = _convert_parser_tool_calls(output.tool_calls)
                 cleaned_text = regular_content
@@ -8752,6 +8773,7 @@ async def create_anthropic_message(
                 )
                 cleaned_text = extraction.cleaned_text
                 tool_calls = extraction.tool_calls
+                tool_call_warnings = _tool_call_warnings(extraction)
                 recovered, withheld_payload = _nonstream_recovery_text(
                     extraction,
                     regular_content,
@@ -8793,9 +8815,13 @@ async def create_anthropic_message(
                 thinking=cleaned_thinking if cleaned_thinking else None,
                 cached_tokens=output.cached_tokens,
                 request_uses_cache_control=request_has_cache_control(request),
+                tool_call_warnings=tool_call_warnings,
             )
 
-            return response.model_dump_json()
+            warnings_excluded = (
+                None if tool_call_warnings else {"tool_call_warnings"}
+            )
+            return response.model_dump_json(exclude=warnings_excluded)
 
         return await _json_response_or_keepalive(
             http_request,
@@ -9602,6 +9628,7 @@ async def create_response(
             )
 
             # Parse tool calls
+            tool_call_warnings = None
             if output.tool_calls:
                 tool_calls = _convert_parser_tool_calls(output.tool_calls)
                 cleaned_text = regular_content
@@ -9618,6 +9645,7 @@ async def create_response(
                 )
                 cleaned_text = extraction.cleaned_text
                 tool_calls = extraction.tool_calls
+                tool_call_warnings = _tool_call_warnings(extraction)
                 recovered, withheld_payload = _nonstream_recovery_text(
                     extraction,
                     regular_content,
@@ -9717,6 +9745,7 @@ async def create_response(
                 max_output_tokens=request.max_output_tokens,
                 previous_response_id=request.previous_response_id,
                 incomplete_details={"reason": "max_output_tokens"} if truncated else None,
+                tool_call_warnings=tool_call_warnings,
             )
 
             # Store response
@@ -9726,7 +9755,10 @@ async def create_response(
                     input_messages=current_input_messages,
                 )
 
-            return response_obj.model_dump_json()
+            warnings_excluded = (
+                None if tool_call_warnings else {"tool_call_warnings"}
+            )
+            return response_obj.model_dump_json(exclude=warnings_excluded)
 
         json_headers = {_REQUEST_ID_HEADER: inference_request_id}
         if response_format_warning:
@@ -10159,6 +10191,7 @@ async def stream_responses_api(
     tool_calls = None
     tool_failure = None
     parse_errors: tuple = ()
+    tool_call_warnings = None
     cleaned_text = accumulated_text
     if last_output and last_output.tool_calls:
         tool_calls = _convert_parser_tool_calls(last_output.tool_calls)
@@ -10179,6 +10212,7 @@ async def stream_responses_api(
         cleaned_text = extraction.cleaned_text
         tool_calls = extraction.tool_calls
         parse_errors = extraction.parse_errors
+        tool_call_warnings = _tool_call_warnings(extraction)
         tool_failure = _tool_call_failure(
             extraction,
             finish_reason=last_output.finish_reason if last_output else "stop",
@@ -10500,6 +10534,8 @@ async def stream_responses_api(
         final_response["incomplete_details"] = {"reason": "max_output_tokens"}
     if request.previous_response_id:
         final_response["previous_response_id"] = request.previous_response_id
+    if tool_call_warnings:
+        final_response["tool_call_warnings"] = tool_call_warnings
 
     seq = stream_state.next_sequence()
     yield format_sse_event(

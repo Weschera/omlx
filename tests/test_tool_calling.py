@@ -5473,6 +5473,35 @@ def test_final_native_rejection_reports_only_a_lost_call(
     assert result.parse_errors == errors
 
 
+@pytest.mark.parametrize("valid_first", [True, False], ids=["after", "before"])
+def test_partial_native_rejection_counts_dropped_sibling(valid_first):
+    tok = _qwen_parser_tokenizer("mlx_lm.tool_parsers.mistral")
+    tools = [{"function": {"name": "read"}}]
+    good = '[TOOL_CALLS]read[ARGS]{"path": "a.txt"}'
+    bad = '[TOOL_CALLS]read[ARGS]{"path": "b.txt": 5-9"}'
+    raw = good + bad if valid_first else bad + good
+    result = extract_tool_calls_with_thinking("", raw, tok, tools, finish_reason="stop")
+
+    assert len(result.tool_calls or []) == 1
+    assert result.parse_errors == ()
+    assert result.rejected_tool_calls == 1
+
+
+def test_native_rejection_ignores_prose_tool_mention():
+    tok = _qwen_parser_tokenizer("mlx_lm.tool_parsers.mistral")
+    tools = [{"function": {"name": "read"}}]
+    result = extract_tool_calls_with_thinking(
+        "",
+        'The [TOOL_CALLS] marker, e.g. read("a")',
+        tok,
+        tools,
+        finish_reason="stop",
+    )
+
+    assert result.tool_calls is None
+    assert result.rejected_tool_calls == 0
+
+
 class TestAttributeStyleFunctionDialect:
     """Tests for the attribute-style <function name="..."> dialect (#3429).
 
